@@ -29,6 +29,8 @@ transfers. It covers the following behavior.
 - Incomplete joins, player reassignment, secondary withdrawal and lost writes.
 - Reset rearming, stale supervisor identities and malformed development settings.
 - Partial setup failures, ownership changes and interrupted report replacement.
+- DualShock 4 rumble: the haptic converter on synthetic audio, the `r10` gateway,
+  the Bluetooth frame and its CRC, link detection, endpoint choice and the motor rule.
 
 `tests/checks/` contains the compiled controls. `tests/fixtures/client-layout.json`
 is a small, readable table derived from a reported layout: its users are sample

@@ -67,7 +67,8 @@ The stable release uses the same controller code.
 **Risk of Rain 2** (`PPSA06516`) now gets 10 seconds to load after detection
 before controller setup begins. Other games keep the 1.5-second wait.
 
-**DS4 vibration remains unavailable.** Physical multiplayer and live
+**DS4 vibration is experimental** (the game's haptic audio converted into
+classic rumble; see [docs/RUMBLE.md](docs/RUMBLE.md)). Physical multiplayer and live
 DualSense swaps need more testing. Automated tests cover up to four players.
 
 - **NBA 2K27** includes an experimental fix for unresponsive buttons on

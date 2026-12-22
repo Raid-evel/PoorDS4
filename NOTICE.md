@@ -92,4 +92,14 @@ Ghostcontrol's history also credits ItsDeidara, da-chemizt, Fsociety,
 Adailton Silva and sonik-br for earlier controller work.
 Ghostcontrol's USB implementations and binaries are outside this release.
 
+The experimental DualShock 4 rumble (see [docs/RUMBLE.md](docs/RUMBLE.md)) was
+contributed by Raid-evel. The way it reaches the console's Bluetooth chip was
+learned from [AnyPad PS5](https://codeberg.org/elmonomalva0/Any-Pad-ps5) by
+elmonomalvad0 (GPL-3.0-or-later); no AnyPad source file is included. The
+conversion recipe follows the idea described by HamsterCL in
+[KytyPS5 pull request 1397](https://github.com/KytyPS5/KytyPS5/pull/1397)
+(written anew here, in integer arithmetic; no code was taken from it), and
+the output report layout is the one documented on the PS Developer Wiki
+("DS4-BT").
+
 PoorDS4 is distributed under GPL-3.0-or-later. See [LICENSE](LICENSE).

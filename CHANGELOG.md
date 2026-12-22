@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Experimental DualShock 4 rumble in PS5 games: the game's haptic audio is
+  converted into two motor values and written to the pad over the console's
+  Bluetooth link. No settings. `make POORDS4_DS4_RUMBLE=0` or an empty
+  `/data/poords4/no-ds4-rumble` turns it off. See [docs/RUMBLE.md](docs/RUMBLE.md).
+
+### Fixed
+
+- Wait for the game to open its pad before binding to a client entry; Astro Bot
+  was left without input on 13.42.
+
 ## v0.3.0
 
 Changes since [v0.2.0](https://github.com/ItsBlurf/PoorDS4/releases/tag/v0.2.0).

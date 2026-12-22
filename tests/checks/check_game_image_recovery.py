@@ -154,6 +154,13 @@ if '\ngame_rumble_routes_open(' in main:
 if 'GameInputFocus' in session:
     program += '\n#include "game_input_focus.h"\n'
     program += 'static void release_stale_game_inputs(GameInputFocus *f,pid_t pid,intptr_t a){(void)f;(void)pid;(void)a;}\n'
+# DualShock 4 rumble: the session only tells the writer to stop the motors
+# when it ends; it reads nothing from an image that may be gone.
+rumble_stop = 'ds4_rumble_poll(' in session
+program += 'static int ds4_rumble_final_calls;\n'
+if rumble_stop:
+    program += ('static void ds4_rumble_poll(pid_t pid,intptr_t args,uint64_t now,int final,int menu)'
+                '{(void)pid;(void)args;(void)now;(void)menu;ds4_rumble_final_calls+=final;}\n')
 program += 'static unsigned '+session
 program += r'''
 static void setup(void){
@@ -231,6 +238,7 @@ static int exec_session(void){
  CHECK(title_saved);
  CHECK(!strcmp(game_session_end_reason_name(reason),"game_image_changed"));
  CHECK(!rumble_close_calls && !update_calls && !remove_calls && !quiesce_calls && close_calls==1);
+ CHECK(ds4_rumble_final_calls==DS4_RUMBLE_STOPS);
  return 0;
 }
 static int refresh_cleanup(void){
@@ -284,6 +292,7 @@ int main(void){
 }
 '''
 cc = os.environ.get('POORDS4_HOST_CC','gcc')
+program = program.replace('DS4_RUMBLE_STOPS', '1' if rumble_stop else '0')
 with tempfile.TemporaryDirectory(prefix='game-image-recovery-') as tmp:
     tmp = Path(tmp)
     (tmp/'sys').mkdir()

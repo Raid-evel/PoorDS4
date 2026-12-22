@@ -392,6 +392,8 @@ lifecycle_should_stop(void)
     return g_shutdown_requested != 0;
 }
 
+static void ds4_rumble_idle(void);   /* DualShock 4 rumble, docs/RUMBLE.md */
+
 static int
 sleep_interruptible(unsigned microseconds)
 {
@@ -399,6 +401,7 @@ sleep_interruptible(unsigned microseconds)
         if (lifecycle_should_stop())
             return -1;
         unsigned slice = microseconds > 100000u ? 100000u : microseconds;
+        ds4_rumble_idle();
         usleep(slice);
         microseconds -= slice;
     }
@@ -612,6 +615,14 @@ game_bridge_notify(const char *message)
     poords4_log(
         "[PoorDS4] notification result=0x%08x message=%s\n",
         (uint32_t)result, message ? message : "");
+}
+
+#include "ds4_rumble.h"
+
+static void
+ds4_rumble_idle(void)
+{
+    ds4_rumble_idle_poll(g_reader_pid, g_reader_args);
 }
 
 typedef enum {
@@ -1381,6 +1392,11 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
         memset(&pad, 0, sizeof(pad));
         refresh_simulated_pads_config();
         int sim_on_primary = (g_sim_mask & (1 << primary_slot)) != 0;
+        /* The console's menu in front of the game: app-focus pattern 0x...007
+         * (0x6007 and 0x2007 seen on 13.42; a game was 0x18 and 0x2018). */
+        ds4_rumble_poll(game_pid, bridge_args, monotonic_milliseconds(), 0,
+            focus.blocked || (g_app_focus_pattern_known &&
+            ((uint32_t)g_app_focus_pattern & UINT32_C(0xfff)) == UINT32_C(0x007)));
 
         int read_result = wireless_ds4_remote_reader_read(
             reader_pid, reader_args, &pad, sizeof(pad), &seq);
@@ -1844,6 +1860,7 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
         process_alive(game_pid);
     /* Exec destroyed the old game mapping. Do not neutralize or restore old
      * addresses in the new image; source commands have bounded expiry. */
+    ds4_rumble_poll(game_pid, bridge_args, monotonic_milliseconds(), 1, 0);
     int rumble_cleanup=final_image_state>0?-3:g_skip_remote_cleanup?-2:game_rumble_routes_close(rumbles,game_alive);
     poords4_log("[PoorDS4] GAME RUMBLE cleanup=%d requests=%llu sent=%llu native_ack=%llu errors=%llu\n",
         rumble_cleanup,(unsigned long long)rumble->requests,(unsigned long long)rumble->submissions,
@@ -2278,6 +2295,7 @@ main(void)
     write_supervisor_state("waiting_for_game", -1, 0, 0, 1);
     game_bridge_notify(
         "PoorDS4: wireless DS4 ready; waiting for a PS5 game");
+    ds4_rumble_start();
 
     pid_t launch_candidate_pid = -1;
     uint64_t launch_candidate_since_ms = 0;
@@ -2906,6 +2924,7 @@ cleanup:
     poords4_log(
         "[PoorDS4] game bridge exit=%d sessions=%u total_out=%llu\n",
         exit_code, sessions, total_output_frames);
+    ds4_rumble_stop();
     payload_exit(exit_code);
     return 0;
 }
