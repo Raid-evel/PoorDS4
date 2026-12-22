@@ -6103,6 +6103,16 @@ game_bridge_select_pad_handle(
         }
         if (handle <= 0)
             continue;
+        /* While Astro Bot (PPSA21567) starts on 13.42, its first client entry
+         * holds handle 0x200 and user 8 for some seconds, before the game
+         * opens the pad. Binding to it left the game without input. Every
+         * opened handle observed is 0x03xxyy00: wait for one. */
+        if ((uint32_t)handle < UINT32_C(0x10000)) {
+            report_printf(report_fd,
+                          "pad_client_not_open slot=%u handle=0x%08x user_id=0x%08x\n",
+                          slot, (uint32_t)handle, (uint32_t)user_and_port[0]);
+            continue;
+        }
 
         /* Preserve enough per-entry structure to diagnose a future firmware
          * without requiring a special payload or a second reproduction. */
