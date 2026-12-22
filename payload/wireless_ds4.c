@@ -207,6 +207,14 @@ static int __attribute__((unused)) remote_pad_identity_1160(
 static int remote_pad_is_known_ds4(
     int32_t connected, uint16_t vendor, uint16_t product);
 static int g_report_archive_fd = -1;
+#if POORDS4_DS4_RUMBLE
+/* Set by the supervisor before a game is installed. 0: the haptic import is
+ * left alone and the game is patched exactly as without DualShock 4 rumble. */
+static int g_ds4_rumble_enabled = 1;
+#define POORDS4_RUMBLE_IMPORT_NAME , "sceAudioOut2PortSetAttributes"
+#else
+#define POORDS4_RUMBLE_IMPORT_NAME
+#endif
 
 /* Firmware admission evidence captured from the already-safe RemotePlay
  * source process. A game on the same firmware must expose the identical
@@ -783,7 +791,20 @@ remote_pad_reader_stub_end(void)
  * game and must remain position independent: no local calls, global accesses,
  * or libc helpers are permitted in the copied range.
  */
+#define POORDS4_GAME_BRIDGE_PAD_API_COUNT 12u
+/* DualShock 4 rumble (docs/RUMBLE.md). Kind 12 is sceAudioOut2PortSetAttributes,
+ * hooked only to read the game's haptic audio. It is optional: when the symbol
+ * does not resolve, or rumble is turned off, its original stays 0 and the
+ * import is never looked for or patched. POORDS4_DS4_RUMBLE=0 builds the
+ * bridge without it. */
+#ifndef POORDS4_DS4_RUMBLE
+#define POORDS4_DS4_RUMBLE 1
+#endif
+#if POORDS4_DS4_RUMBLE
+#define POORDS4_GAME_BRIDGE_API_COUNT 13u
+#else
 #define POORDS4_GAME_BRIDGE_API_COUNT 12u
+#endif
 #define POORDS4_GAME_BRIDGE_MAGIC UINT32_C(0x34424744) /* "DGB4" */
 #define POORDS4_GAME_BRIDGE_PAD_SIZE 120u
 #define POORDS4_GAME_BRIDGE_LAYOUT_V1 UINT32_C(0x52433433) /* legacy ABI v1 */
@@ -939,6 +960,10 @@ _Static_assert(sizeof(GamePadBridgeArgs) == 5968,
 #define POORDS4_EMPTY_READ_DIAG_MAGIC UINT32_C(0x31524550)
 #define POORDS4_CLIENT_BINDING_MAGIC UINT32_C(0x31424350)
 #include "trigger_effect_state.h"
+#if POORDS4_DS4_RUMBLE
+#include "haptic_rumble_game.h"
+#define POORDS4_HAPTIC_MAGIC UINT32_C(0x31504148) /* "HAP1" */
+#endif
 typedef struct {
     GamePadBridgeArgs input;
     uint32_t magic, reserved;
@@ -981,6 +1006,15 @@ typedef struct {
     volatile intptr_t consumer_output;
     volatile int32_t consumer_handle, consumer_result;
     volatile uint32_t consumer_connected, consumer_count;
+#if POORDS4_DS4_RUMBLE
+    /* DualShock 4 rumble, appended after every earlier extension. The stub
+     * of sceAudioOut2PortSetAttributes converts each block of the haptic
+     * port here and calls Sony's function with the untouched arguments. */
+    uint32_t haptic_magic;
+    uint32_t haptic_hooks;              /* import slots redirected at install */
+    intptr_t fp_audio2_set_attributes;
+    PoorDS4HapticState haptic;
+#endif
 } GamePadBridgeTriggerArgs;
 _Static_assert(offsetof(GamePadBridgeTriggerArgs,magic)==5968,
                "Trigger extension changed the original input prefix");
@@ -2578,6 +2612,49 @@ game_pad_device_class_info_stub(int32_t handle, void *out, GamePadBridgeArgs *ar
     /* Observation only: do not override Sony's result, buffer or lifecycle. */
     return result;
 }
+
+#if POORDS4_DS4_RUMBLE
+/* sceAudioOut2PortSetAttributes(port, attributes, count). Entries are 24
+ * bytes: id at +0, value pointer at +8, size at +16. Attribute 0 is the PCM
+ * block: its value points at the buffer pointer. A port handle is
+ * type << 16 | index, and type 6 is the haptic (vibration) port.
+ *
+ * The gateway of this kind passes the arguments block in r10, a scratch
+ * register no C argument uses, so all six argument registers reach Sony's
+ * function exactly as the game set them. The block is only read; the call
+ * and its result are the game's own. */
+__attribute__((noinline, used, section(".text.ds4gamebridge")))
+int32_t
+game_audio2_set_attributes_stub(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
+{
+    register uintptr_t args_register __asm__("r10");
+    __asm__ volatile("" : "=r"(args_register));
+    GamePadBridgeTriggerArgs *t = (GamePadBridgeTriggerArgs *)args_register;
+    if (!poords4_output_pointer((intptr_t)t) || t->input.magic != POORDS4_GAME_BRIDGE_MAGIC ||
+        t->magic != POORDS4_TRIGGER_ARGS_MAGIC || t->haptic_magic != POORDS4_HAPTIC_MAGIC ||
+        !poords4_output_pointer(t->fp_audio2_set_attributes))
+        return (int32_t)0x80260001u;
+    int32_t (*native)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) =
+        (void *)t->fp_audio2_set_attributes;
+    const volatile struct { uint32_t id; int32_t reserved; const void *value; uint64_t size; } *list = (void *)b;
+    uint32_t count = (uint32_t)c;
+    if (((uint32_t)a & UINT32_C(0xff00ff00)) == 0 && ((uint32_t)a >> 16) == 6u &&
+        poords4_output_pointer((intptr_t)list) && count <= 8u) {
+        for (uint32_t index = 0; index < count; ++index) {
+            const void *value = list[index].value;
+            if (list[index].id != 0u || list[index].size < 8u ||
+                !poords4_output_pointer((intptr_t)value))
+                continue;
+            const void *block = *(const void *const volatile *)value;
+            if (poords4_output_pointer((intptr_t)block))
+                poords4_haptic_block(&t->haptic, block);
+        }
+    }
+    /* A tail jump: once Sony's function is entered nothing returns here, so
+     * no thread of the game is left inside this stub while it waits. */
+    __attribute__((musttail)) return native(a, b, c, d, e, f);
+}
+#endif
 
 __attribute__((noinline, used, section(".text.ds4gamebridge")))
 void
@@ -4517,9 +4594,11 @@ game_bridge_make_gateway(uint8_t gateway[16], intptr_t gateway_address,
                          int args_in_rcx)
 {
     memset(gateway, 0x90, 16);
-    gateway[0] = 0x48;
+    /* args_in_rcx == 2 selects r10 (lea r10,[rip+disp32] = 4c 8d 15) for the
+     * audio stub, which keeps all six argument registers intact. */
+    gateway[0] = args_in_rcx == 2 ? 0x4c : 0x48;
     gateway[1] = 0x8d;
-    gateway[2] = args_in_rcx ? 0x0d : 0x15; /* lea rcx/rdx,[rip+disp32] */
+    gateway[2] = args_in_rcx == 1 ? 0x0d : 0x15; /* lea rcx/rdx,[rip+disp32] */
     int64_t args_delta =
         (int64_t)args_address - (int64_t)(gateway_address + 7);
     int64_t stub_delta =
@@ -5090,7 +5169,7 @@ game_bridge_dump_modules_report(
             "scePadReadState", "scePadReadStateExt", "scePadRead",
             "scePadReadExt", "scePadGetDataInternal",
             "scePadGetControllerInformation",
-            "scePadGetExtControllerInformation", "scePadGetTriggerEffectState", "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect", "scePadDeviceClassGetExtendedInformation"};
+            "scePadGetExtControllerInformation", "scePadGetTriggerEffectState", "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect", "scePadDeviceClassGetExtendedInformation" POORDS4_RUMBLE_IMPORT_NAME};
         MOD_PRINT("\n--------------------------------------------------------------------------------\n");
         MOD_PRINT("Hooked Imports (%u hooks found):\n", hook_count);
         MOD_PRINT("--------------------------------------------------------------------------------\n");
@@ -5136,7 +5215,7 @@ game_bridge_collect_import_hooks(
         "scePadReadState", "scePadReadStateExt", "scePadRead",
         "scePadReadExt", "scePadGetDataInternal",
         "scePadGetControllerInformation",
-        "scePadGetExtControllerInformation", "scePadGetTriggerEffectState", "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect", "scePadDeviceClassGetExtendedInformation"};
+        "scePadGetExtControllerInformation", "scePadGetTriggerEffectState", "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect", "scePadDeviceClassGetExtendedInformation" POORDS4_RUMBLE_IMPORT_NAME};
     for (unsigned kind = 0; kind < POORDS4_GAME_BRIDGE_API_COUNT; ++kind) {
         memset(nids[kind], 0, sizeof(nids[kind]));
         nid_encode(names[kind], nids[kind]);
@@ -5427,6 +5506,24 @@ game_bridge_collect_import_hooks(
             /* BIND_NOW imports should already equal libScePad's export.
              * Refuse lazy/unexpected slots instead of overwriting a resolver
              * or a hook owned by another payload. */
+            /* The haptic import is optional. One that points at another
+             * loaded module (a wrapper, another payload's library) is simply
+             * not ours; only a pointer outside every module can be a stale
+             * PoorDS4 gateway. */
+            if (kind >= (int)POORDS4_GAME_BRIDGE_PAD_API_COUNT &&
+                current != (uint64_t)originals[kind] &&
+                (!allow_nonoriginal ||
+                 game_bridge_pointer_in_loaded_object(target, current) != 0)) {
+                report_printf(
+                    report_fd,
+                    "import_slot_skipped haptic module=0x%llx slot=0x%lx "
+                    "kind=%d current=0x%llx expected=0x%lx\n",
+                    (unsigned long long)object.mapbase,
+                    (unsigned long)slot, kind,
+                    (unsigned long long)current,
+                    (unsigned long)originals[kind]);
+                continue;
+            }
             if (current != (uint64_t)originals[kind] &&
                 !allow_nonoriginal) {
                 report_printf(
@@ -5449,6 +5546,13 @@ game_bridge_collect_import_hooks(
             if (duplicate)
                 continue;
             if (*out_count >= POORDS4_GAME_BRIDGE_MAX_IMPORT_HOOKS) {
+                if (kind >= (int)POORDS4_GAME_BRIDGE_PAD_API_COUNT) {
+                    /* Rumble is optional; the pad hooks are not. */
+                    report_printf(report_fd,
+                        "import_slot_skipped haptic reason=table_full slot=0x%lx kind=%d\n",
+                        (unsigned long)slot, kind);
+                    continue;
+                }
                 report_printf(report_fd, "error=too_many_import_hooks\n");
                 return -1;
             }
@@ -5490,6 +5594,35 @@ game_bridge_collect_import_hooks(
     return 0;
 #endif
 }
+
+#if POORDS4_DS4_RUMBLE
+/* Original of the optional haptic hook, or 0. A library that is not loaded,
+ * a symbol that does not resolve or rumble turned off only leave the game's
+ * haptic import alone; the pad bridge does not depend on it. On 13.42 the
+ * sceAudioOut2 functions live inside libSceAudioOut itself; a separate
+ * libSceAudioOut2 is tried first in case some firmware has one. */
+static intptr_t
+game_bridge_resolve_haptic(pid_t target, int report_fd)
+{
+    uint32_t audio = 0, audio2 = 0;
+    intptr_t original = 0;
+    if (g_ds4_rumble_enabled) {
+        if (get_lib_quiet(target, "libSceAudioOut2.sprx", &audio2) != 0)
+            (void)get_lib_quiet(target, "libSceAudioOut2", &audio2);
+        if (!audio2 && get_lib_quiet(target, "libSceAudioOut.sprx", &audio) != 0)
+            (void)get_lib_quiet(target, "libSceAudioOut", &audio);
+        if (audio2 || audio)
+            original = resolve_sym(target, audio2 ? audio2 : audio,
+                                   "sceAudioOut2PortSetAttributes");
+        if (!poords4_output_pointer(original))
+            original = 0;
+    }
+    report_printf(report_fd,
+        "haptic_rumble enabled=%d libaudio=0x%x libaudio2=0x%x set_attributes=0x%lx\n",
+        g_ds4_rumble_enabled, audio, audio2, (unsigned long)original);
+    return original;
+}
+#endif
 
 /* Recover a bridge ABI v1 instance whose supervisor disappeared before it restored the
  * eboot import slots.  This path never stops the game and never invokes a
@@ -5541,7 +5674,7 @@ game_bridge_recover_stale_v1(
         int32_t displacement = 0;
         if (current <= 0 || game_bridge_process_read(
                 target, current, gateway, sizeof(gateway)) != 0 ||
-            gateway[0] != 0x48 || gateway[1] != 0x8d ||
+            (gateway[0] != 0x48 && gateway[0] != 0x4c) || gateway[1] != 0x8d ||
             (gateway[2] != 0x15 && gateway[2] != 0x0d) ||
             gateway[7] != 0xe9 || gateway[12] != 0x90 ||
             gateway[13] != 0x90 || gateway[14] != 0x90 ||
@@ -5635,7 +5768,7 @@ game_bridge_recover_stale_v1(
             (current != original && current != gateway_address) ||
             game_bridge_process_read(
                 target, gateway_address, gateway, sizeof(gateway)) != 0 ||
-            gateway[0] != 0x48 || gateway[1] != 0x8d ||
+            (gateway[0] != 0x48 && gateway[0] != 0x4c) || gateway[1] != 0x8d ||
             (gateway[2] != 0x15 && gateway[2] != 0x0d) ||
             gateway[7] != 0xe9) {
             report_printf(
@@ -6834,6 +6967,9 @@ wireless_ds4_game_bridge_run_passive(
         resolve_sym(target, libpad_handle, "scePadSetTriggerEffect"),
         resolve_sym(target, libpad_handle, "scePadDeviceClassGetExtendedInformation")
     };
+#if POORDS4_DS4_RUMBLE
+    originals[12] = game_bridge_resolve_haptic(target, report_fd);
+#endif
     uint8_t fingerprints[6][256];
     memset(fingerprints, 0, sizeof(fingerprints));
     for (unsigned index = 0; index < 6; ++index) {
@@ -7183,6 +7319,9 @@ wireless_ds4_game_bridge_run_passive(
         (uintptr_t)game_pad_set_vibration_mode_stub,
         (uintptr_t)game_pad_set_trigger_effect_stub,
         (uintptr_t)game_pad_device_class_info_stub
+#if POORDS4_DS4_RUMBLE
+        , (uintptr_t)game_audio2_set_attributes_stub
+#endif
     };
     if (local_stub_end <= local_stub_base)
         goto done;
@@ -7238,7 +7377,12 @@ wireless_ds4_game_bridge_run_passive(
         goto done;
     }
     intptr_t remote_stubs[POORDS4_GAME_BRIDGE_API_COUNT];
-    static const uint8_t args_in_rcx[POORDS4_GAME_BRIDGE_API_COUNT] = {0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0};
+    /* 0: arguments block in rdx, 1: in rcx, 2 (the audio stub): in r10. */
+    static const uint8_t args_in_rcx[POORDS4_GAME_BRIDGE_API_COUNT] = {0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0
+#if POORDS4_DS4_RUMBLE
+        , 0, 2
+#endif
+    };
     for (unsigned index = 0; index < POORDS4_GAME_BRIDGE_API_COUNT; ++index) {
         remote_stubs[index] = code_address +
             (intptr_t)(local_stubs[index] - local_stub_base);
@@ -7342,6 +7486,14 @@ wireless_ds4_game_bridge_run_passive(
         .fp_device_class_info=originals[11],
         .device_class_diag_magic=POORDS4_DEVICE_CLASS_DIAG_MAGIC};
     trigger_args.client_binding_magic = POORDS4_CLIENT_BINDING_MAGIC;
+#if POORDS4_DS4_RUMBLE
+    trigger_args.haptic_magic = POORDS4_HAPTIC_MAGIC;
+    trigger_args.fp_audio2_set_attributes = originals[12];
+    for (uint32_t index = 0; index < hook_count; ++index)
+        if (hooks[index].kind == 12u)
+            trigger_args.haptic_hooks++;
+    report_printf(report_fd, "haptic_hooks=%u\n", trigger_args.haptic_hooks);
+#endif
     trigger_args.input.slots[0].reserved[2] = POORDS4_CLIENT_BINDING_MAGIC;
     trigger_args.connection_policy = game_bridge_connection_policy(title);
     report_printf(report_fd, "controller_connection_policy=%s\n",
@@ -8083,6 +8235,73 @@ wireless_ds4_game_bridge_status(pid_t game_pid, intptr_t args_kaddr,
         out_status->slots[s].connected = slot_pad.connected;
     }
     return 0;
+#endif
+}
+
+void
+wireless_ds4_rumble_enable(int enabled)
+{
+#if POORDS4_DS4_RUMBLE
+    g_ds4_rumble_enabled = enabled != 0;
+#else
+    (void)enabled;
+#endif
+}
+
+/* Copies what the in-game converter last wrote. Read-only. */
+int
+wireless_ds4_game_bridge_haptic(pid_t game_pid, intptr_t args_address,
+                                PoorDS4HapticSnapshot *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+#if !defined(__PROSPERO__) || !POORDS4_DS4_RUMBLE
+    (void)game_pid; (void)args_address;
+    return -1;
+#else
+    struct {
+        uint32_t magic, hooks;
+        intptr_t fp;
+        uint32_t ready, grain, motors, blocks, ring_head, reserved;
+        uint16_t ring[2u * POORDS4_HAPTIC_RING];
+    } block;
+    _Static_assert(sizeof(block) == offsetof(GamePadBridgeTriggerArgs, haptic) +
+                   offsetof(PoorDS4HapticState, low_q8) -
+                   offsetof(GamePadBridgeTriggerArgs, haptic_magic),
+                   "haptic block mirrors the tail of the args");
+    _Static_assert(sizeof(out->ring) == sizeof(block.ring), "haptic ring size");
+    if (game_pid <= 0 || !args_address || !out ||
+        wireless_ds4_game_bridge_image_state(game_pid) != 0)
+        return -1;
+    if (remote_reader_copyout(game_pid,
+            args_address + (intptr_t)offsetof(GamePadBridgeTriggerArgs, haptic_magic),
+            &block, sizeof(block)) != 0 ||
+        block.magic != POORDS4_HAPTIC_MAGIC)
+        return -1;
+    out->hooks = block.hooks;
+    out->ready = block.ready == POORDS4_HAPTIC_READY;
+    out->grain = block.grain;
+    out->large = (uint8_t)block.motors;
+    out->small = (uint8_t)(block.motors >> 8);
+    out->blocks = block.blocks;
+    out->ring_head = block.ring_head;
+    memcpy(out->ring, block.ring, sizeof(out->ring));
+    return 0;
+#endif
+}
+
+/* Tells the converter how many frames each block of the game holds. */
+int
+wireless_ds4_game_bridge_haptic_grain(pid_t game_pid, intptr_t args_address, uint32_t grain)
+{
+#if !defined(__PROSPERO__) || !POORDS4_DS4_RUMBLE
+    (void)game_pid; (void)args_address; (void)grain;
+    return -1;
+#else
+    if (game_pid <= 0 || !args_address || (grain != 256u && grain != 512u && grain != 1024u))
+        return -1;
+    return game_bridge_process_write(game_pid,
+            args_address + (intptr_t)offsetof(GamePadBridgeTriggerArgs, haptic) +
+            (intptr_t)offsetof(PoorDS4HapticState, grain), &grain, sizeof(grain));
 #endif
 }
 

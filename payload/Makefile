@@ -20,6 +20,14 @@ CFLAGS  += -D__PROSPERO__ -Wall -Wextra -Wshadow -Wunreachable-code \
 	-Werror -Wno-unused-but-set-global -g -O2 -fPIC \
 	-fno-stack-protector -fno-jump-tables -ffunction-sections -fdata-sections \
 	-fdebug-compilation-dir=.
+# DualShock 4 rumble (docs/RUMBLE.md). POORDS4_DS4_RUMBLE=0 builds without it.
+# Its converter is copied into the game: it must not be turned into SIMD code
+# that loads constants from .rodata. tools/check_copied_code.py checks it.
+POORDS4_DS4_RUMBLE ?= 1
+CFLAGS  += -DPOORDS4_DS4_RUMBLE=$(POORDS4_DS4_RUMBLE)
+ifneq ($(POORDS4_DS4_RUMBLE),0)
+CFLAGS  += -fno-vectorize -fno-slp-vectorize
+endif
 LDFLAGS      += -Wl,--gc-sections,--build-id=sha1
 RUNTIME_LIBS := -nodefaultlibs -lc -lkernel_web -lSceLibcInternal
 BRIDGE_LIBS  := $(RUNTIME_LIBS) -lSceUserService

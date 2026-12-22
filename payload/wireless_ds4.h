@@ -285,6 +285,21 @@ typedef struct {
 
 int wireless_ds4_game_bridge_status(pid_t game_pid, intptr_t args_address,
                                    PoorDS4GameBridgeStatus *out_status);
+/* DualShock 4 rumble (docs/RUMBLE.md): what the converter inside the game
+ * made of its haptic audio. ring holds the left and right peak (16-bit sample
+ * units) of each 5.33 ms; ring_head is the next entry to be written. */
+typedef struct {
+    uint32_t hooks;             /* haptic import slots redirected in this game */
+    int ready;                  /* the converter has run */
+    uint32_t grain, blocks, ring_head;
+    uint8_t large, small;       /* motor values, 0-255 */
+    uint16_t ring[64];
+} PoorDS4HapticSnapshot;
+void wireless_ds4_rumble_enable(int enabled);
+int wireless_ds4_game_bridge_haptic(pid_t game_pid, intptr_t args_address,
+                                    PoorDS4HapticSnapshot *out);
+int wireless_ds4_game_bridge_haptic_grain(pid_t game_pid, intptr_t args_address,
+                                          uint32_t grain);
 int wireless_ds4_game_bridge_check_reset(pid_t game_pid,
                                         intptr_t args_address);
 int wireless_ds4_game_bridge_remove(pid_t game_pid,
